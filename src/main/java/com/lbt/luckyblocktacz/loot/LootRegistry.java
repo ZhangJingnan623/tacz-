@@ -73,38 +73,47 @@ public final class LootRegistry {
     private static void reward(ServerLevel level, BlockPos pos, ServerPlayer p, int luck, RandomSource r) {
         boolean gun = r.nextDouble() < gunChance(luck);
         if (gun) {
-            int count = switch (luck) {
-                case 50 -> 2 + r.nextInt(2);   // 鸿运：2~3 把
-                case 0 -> 1 + r.nextInt(2);    // 平常：1~2 把
-                default -> 1;                  // 霉运/噩运：1 把
+            // 最多一把枪。少给枪之后把"配套"做厚，暴力感靠弹药/配件/装备补回来。
+            int stacks = switch (luck) {
+                case 50 -> 4;   // 鸿运：4 组同口径子弹
+                case 0 -> 3;    // 平常：3 组
+                default -> 2;   // 霉运/噩运：2 组
             };
-            int stacks = Math.max(2, LBTConfig.ammoStacks(luck));
-            List<ItemStack> drops = TaczBridge.randomLoadout(r, count, stacks, luck >= 0 ? 2 : 1);
+            stacks = Math.max(stacks, LBTConfig.ammoStacks(luck));
+            int attachments = switch (luck) {
+                case 50 -> 4;
+                case 0 -> 3;
+                default -> 1;
+            };
+            // 第二个参数传 1，且 TaczBridge 内部也强制最多一把，双保险
+            List<ItemStack> drops = TaczBridge.randomLoadout(r, 1, stacks, attachments);
             if (drops.isEmpty() && !TaczBridge.available()) {
                 p.displayClientMessage(
                         Component.literal("§c[幸运方块] 未检测到 TaCZ，无法生成枪械"), false);
             }
-            for (ItemStack s : drops) pop(level, pos, s);
+            for (ItemStack s : drops) give(level, pos, p, s);
+            String packs = TaczBridge.lastPacks();
             p.displayClientMessage(
-                    Component.literal("§6⚔ 军火空投！" + count + " 把满弹匣枪械 + 配套弹药"), false);
+                    Component.literal("§6⚔ 军火空投！1 把满弹匣枪械 + " + stacks + " 组配套弹药"
+                            + (packs.isEmpty() ? "" : "  §7[来自 " + packs + "]")), false);
 
-            // 火力补给：小概率再塞点爆炸物
-            if (r.nextDouble() < 0.35) {
-                pop(level, pos, new ItemStack(Items.TNT, 2 + r.nextInt(4)));
-                pop(level, pos, new ItemStack(Items.GUNPOWDER, 8 + r.nextInt(16)));
+            // 火力补给：单枪时概率提高，用爆炸物补火力
+            if (r.nextDouble() < (luck >= 50 ? 0.5 : 0.35)) {
+                give(level, pos, p, new ItemStack(Items.TNT, 2 + r.nextInt(4)));
+                give(level, pos, p, new ItemStack(Items.GUNPOWDER, 8 + r.nextInt(16)));
             }
         } else {
-            for (ItemStack s : oreOrSupplies(r)) pop(level, pos, s);
-            pop(level, pos, new ItemStack(Items.EXPERIENCE_BOTTLE, 1 + r.nextInt(3)));
+            for (ItemStack s : oreOrSupplies(r)) give(level, pos, p, s);
+            give(level, pos, p, new ItemStack(Items.EXPERIENCE_BOTTLE, 1 + r.nextInt(3)));
         }
 
         // 装备池：鸿运必给，其余有概率给
         if (luck >= 50 || r.nextDouble() < 0.35) {
-            for (ItemStack s : equipment(r, luck)) pop(level, pos, s);
+            for (ItemStack s : equipment(r, luck)) give(level, pos, p, s);
         }
         if (luck >= 50) {
-            pop(level, pos, new ItemStack(Items.GOLDEN_APPLE, 1 + r.nextInt(2)));
-            pop(level, pos, new ItemStack(Items.DIAMOND, 2 + r.nextInt(3)));
+            give(level, pos, p, new ItemStack(Items.GOLDEN_APPLE, 1 + r.nextInt(2)));
+            give(level, pos, p, new ItemStack(Items.DIAMOND, 2 + r.nextInt(3)));
         }
     }
 
@@ -116,11 +125,11 @@ public final class LootRegistry {
                         new ItemStack(Items.NETHERITE_LEGGINGS),
                         new ItemStack(Items.NETHERITE_BOOTS))) {
                     EnchantmentHelper.enchantItem(r, a, 30, true);
-                    pop(level, pos, a);
+                    give(level, pos, p, a);
                 }
             }
-            case 1 -> pop(level, pos, new ItemStack(Items.NETHERITE_BLOCK, 1 + r.nextInt(2)));
-            case 2 -> pop(level, pos, new ItemStack(Items.END_CRYSTAL, 2 + r.nextInt(3)));
+            case 1 -> give(level, pos, p, new ItemStack(Items.NETHERITE_BLOCK, 1 + r.nextInt(2)));
+            case 2 -> give(level, pos, p, new ItemStack(Items.END_CRYSTAL, 2 + r.nextInt(3)));
             case 3 -> visualLightning(level, pos);
             default -> {
                 p.addEffect(new MobEffectInstance(MobEffects.DAMAGE_BOOST, 600, 1));
@@ -157,9 +166,8 @@ public final class LootRegistry {
         ItemStack[] gear = {
                 new ItemStack(Items.NETHERITE_SWORD),
                 new ItemStack(Items.NETHERITE_AXE),
-                new ItemStack(Items.CROSSBOW),
-                new ItemStack(Items.BOW),
                 new ItemStack(Items.TRIDENT),
+                new ItemStack(Items.SHIELD),
                 new ItemStack(Items.ENCHANTED_GOLDEN_APPLE),
                 new ItemStack(Items.TOTEM_OF_UNDYING),
                 new ItemStack(Items.ENDER_PEARL, 4 + r.nextInt(8)),
@@ -168,11 +176,12 @@ public final class LootRegistry {
                 new ItemStack(Items.NETHERITE_INGOT, 1 + r.nextInt(3)),
                 new ItemStack(Items.DIAMOND_BLOCK, 1 + r.nextInt(2)),
         };
+        // 装备池刻意不含弩/弓：一次掉落里只允许出现那一把 TaCZ 枪，不再冒出第二把"像枪的"远程武器
         int n = rich ? 2 + r.nextInt(2) : 1;
         for (int i = 0; i < n; i++) {
             ItemStack g = gear[r.nextInt(gear.length)].copy();
             if (g.is(Items.NETHERITE_SWORD) || g.is(Items.NETHERITE_AXE)
-                    || g.is(Items.CROSSBOW) || g.is(Items.BOW) || g.is(Items.TRIDENT)) {
+                    || g.is(Items.TRIDENT) || g.is(Items.SHIELD)) {
                 EnchantmentHelper.enchantItem(r, g, rich ? 30 : 18, true);
             }
             out.add(g);
@@ -322,6 +331,14 @@ public final class LootRegistry {
                     .getMethod("set", EntityDataAccessor.class, Object.class);
             set.invoke(c.getEntityData(), accessor, true);
         } catch (Throwable ignored) { }
+    }
+
+    /** 枪几百把时一次能掉 30+ 个物品：优先直接塞进背包，装不下的才掉地上，避免满地实体卡顿 */
+    private static void give(ServerLevel level, BlockPos pos, ServerPlayer p, ItemStack s) {
+        if (s.isEmpty()) return;
+        ItemStack copy = s.copy();
+        if (p != null && p.getInventory().add(copy)) return;
+        if (!copy.isEmpty()) pop(level, pos, copy);
     }
 
     private static void pop(ServerLevel level, BlockPos pos, ItemStack s) {

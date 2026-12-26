@@ -35,6 +35,8 @@ public final class TaczBridge {
     private static final List<String> GUNS = new ArrayList<>();
     private static final List<String> AMMOS = new ArrayList<>();
     private static final List<String> ATTACHMENTS = new ArrayList<>();
+    /** 枪包命名空间 -> 该包内的枪 ID 列表（用于"每个枪包等概率"抽取） */
+    private static final Map<String, List<String>> GUNS_BY_PACK = new LinkedHashMap<>();
     /** 枪 ID -> 口径 ID */
     private static final Map<String, String> GUN_AMMO = new HashMap<>();
     /** 枪 ID -> 弹匣容量 */
@@ -78,10 +80,13 @@ public final class TaczBridge {
         } catch (Throwable t) {
             log("TaCZ API 不可用: " + t);
         }
-        log("扫描完成 -> 枪=" + GUNS.size() + " 弹药=" + AMMOS.size()
-                + " 配件=" + ATTACHMENTS.size()
+        log("扫描完成 -> 枪=" + GUNS.size() + " 枪包=" + GUNS_BY_PACK.size()
+                + " 弹药=" + AMMOS.size() + " 配件=" + ATTACHMENTS.size()
                 + " 物品=" + (gunItem != null) + "/" + (ammoItem != null)
                 + "/" + (attachmentItem != null) + "/" + (ammoBoxItem != null));
+        for (Map.Entry<String, List<String>> e : GUNS_BY_PACK.entrySet()) {
+            log("  枪包 " + e.getKey() + " -> " + e.getValue().size() + " 把枪");
+        }
     }
 
     private static Item item(String path) {
@@ -144,6 +149,7 @@ public final class TaczBridge {
                 Object index = value(e);
                 if (!valid(id)) continue;
                 GUNS.add(id);
+                GUNS_BY_PACK.computeIfAbsent(packOf(id), k -> new ArrayList<>()).add(id);
 
                 Object data = call(index, "getGunData");
                 Object ammo = (data != null) ? call(data, "getAmmoId") : null;
@@ -273,37 +279,75 @@ public final class TaczBridge {
         return AMMO_STACK.getOrDefault(ammoId, 60);
     }
 
+    /** 从 "namespace:path" 里取出命名空间（即枪包名） */
+    private static String packOf(String id) {
+        int c = id.indexOf(':');
+        return c > 0 ? id.substring(0, c) : "minecraft";
+    }
+
+    public static List<String> packNames() {
+        resolve();
+        return new ArrayList<>(GUNS_BY_PACK.keySet());
+    }
+
+    public static int packCount() { resolve(); return GUNS_BY_PACK.size(); }
+
+    /**
+     * 每个枪包等概率：先随机一个枪包，再在该包内随机一把枪。
+     * 这样 NPGP 那种几十把枪的大包不会把小包刷没，
+     * 放进 .minecraft/tacz 里的每个 zip 都有同样的出场机会。
+     */
     public static String randomGun(RandomSource r) {
-        return GUNS.isEmpty() ? null : GUNS.get(r.nextInt(GUNS.size()));
+        if (GUNS.isEmpty()) return null;
+        List<String> packs = new ArrayList<>(GUNS_BY_PACK.keySet());
+        if (packs.isEmpty()) return GUNS.get(r.nextInt(GUNS.size()));
+        String pack = packs.get(r.nextInt(packs.size()));
+        List<String> list = GUNS_BY_PACK.getOrDefault(pack, Collections.emptyList());
+        // 极端情况下（选中的包为空）回退到全局均匀
+        return list.isEmpty() ? GUNS.get(r.nextInt(GUNS.size())) : list.get(r.nextInt(list.size()));
     }
 
     public static String randomAttachment(RandomSource r) {
         return ATTACHMENTS.isEmpty() ? null : ATTACHMENTS.get(r.nextInt(ATTACHMENTS.size()));
     }
 
-    /** 一整套军火：若干把枪 + 每把枪对应口径的子弹/弹药盒 + 随机配件 */
+    /** 抽中的枪包名，供聊天栏提示用 */
+    public static String lastPacks() {
+        return LAST_PACKS.isEmpty() ? "" : String.join(" / ", LAST_PACKS);
+    }
+
+    private static final List<String> LAST_PACKS = new ArrayList<>();
+
+    /**
+     * 单枪套装：【最多一把枪】。
+     * gunCount 参数无论传多少都强制按 1 处理，从源头杜绝一次掉多把枪。
+     * 抽取仍是"每个枪包等概率"（randomGun 内部先选包再选枪），
+     * 所以几百把枪、十几个包时，每个包都有同样的出场机会。
+     * 命中后给：1 把满弹匣已上膛的枪 + 同口径子弹若干组 + 弹药盒 + 若干配件。
+     */
     public static List<ItemStack> randomLoadout(RandomSource r, int gunCount, int ammoStacks, int attachmentCount) {
         List<ItemStack> out = new ArrayList<>();
+        LAST_PACKS.clear();
         if (!available()) return out;
-        Set<String> used = new HashSet<>();
-        int n = Math.min(Math.max(1, gunCount), GUNS.size());
-        for (int i = 0; i < n; i++) {
-            String gun = randomGun(r);
-            for (int retry = 0; retry < 4 && used.contains(gun); retry++) gun = randomGun(r);
-            if (gun == null) break;
-            used.add(gun);
 
-            out.add(makeGun(gun));
-            String ammo = ammoOf(gun);
-            int stack = stackOf(ammo);
-            for (int k = 0; k < Math.max(1, ammoStacks); k++) out.add(makeAmmo(ammo, stack));
-            out.add(makeAmmoBox(ammo, stack * 6));
-            for (int k = 0; k < attachmentCount; k++) {
-                String att = randomAttachment(r);
-                if (att != null) out.add(makeAttachment(att));
-            }
+        String gun = randomGun(r);
+        if (gun == null) return out;
+        addPack(packOf(gun));
+
+        out.add(makeGun(gun));
+        String ammo = ammoOf(gun);
+        int stack = stackOf(ammo);
+        for (int k = 0; k < Math.max(1, ammoStacks); k++) out.add(makeAmmo(ammo, stack));
+        out.add(makeAmmoBox(ammo, stack * 6));
+        for (int k = 0; k < attachmentCount; k++) {
+            String att = randomAttachment(r);
+            if (att != null) out.add(makeAttachment(att));
         }
         return out;
+    }
+
+    private static void addPack(String p) {
+        if (p != null && !LAST_PACKS.contains(p)) LAST_PACKS.add(p);
     }
 
     /** 兼容旧调用 */
@@ -314,6 +358,7 @@ public final class TaczBridge {
     public static void reload() {
         resolved = false;
         GUNS.clear(); AMMOS.clear(); ATTACHMENTS.clear();
+        GUNS_BY_PACK.clear();
         GUN_AMMO.clear(); GUN_MAG.clear(); AMMO_STACK.clear();
         resolve();
     }
