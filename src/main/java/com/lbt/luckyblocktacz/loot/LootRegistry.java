@@ -8,7 +8,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
-import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.util.RandomSource;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EntityType;
@@ -31,7 +31,7 @@ public final class LootRegistry {
     public static void trigger(ServerLevel level, BlockPos pos, ServerPlayer player,
                                LuckyBlockTier.TierEntry tier) {
         int luck = tier.luck;
-        Random r = level.getRandom();
+        RandomSource r = level.getRandom();
 
         if (luck < 0 && LBTConfig.enablePunish.get() && r.nextDouble() < chanceBad(luck)) {
             punish(level, pos, player, luck, r);
@@ -50,7 +50,7 @@ public final class LootRegistry {
 
     /* ===================== 奖励 ===================== */
 
-    private static void reward(ServerLevel level, BlockPos pos, ServerPlayer p, int luck, Random r) {
+    private static void reward(ServerLevel level, BlockPos pos, ServerPlayer p, int luck, RandomSource r) {
         boolean gun = LBTConfig.enableGun.get() && r.nextDouble() < LBTConfig.gunChance(luck);
         if (gun) {
             List<ItemStack> drops = TaczBridge.randomGunWithAmmo(r, LBTConfig.ammoStacks(luck));
@@ -71,7 +71,7 @@ public final class LootRegistry {
         }
     }
 
-    private static void extraReward(ServerLevel level, BlockPos pos, ServerPlayer p, Random r) {
+    private static void extraReward(ServerLevel level, BlockPos pos, ServerPlayer p, RandomSource r) {
         int pick = r.nextInt(4);
         switch (pick) {
             case 0 -> { // 附魔神装一件
@@ -94,7 +94,7 @@ public final class LootRegistry {
         }
     }
 
-    private static List<ItemStack> oreOrSupplies(Random r) {
+    private static List<ItemStack> oreOrSupplies(RandomSource r) {
         List<ItemStack> l = new ArrayList<>();
         ItemStack[] pool = {
                 new ItemStack(Items.IRON_INGOT, 8 + r.nextInt(16)),
@@ -111,7 +111,7 @@ public final class LootRegistry {
 
     /* ===================== 惩罚 ===================== */
 
-    private static void punish(ServerLevel level, BlockPos pos, ServerPlayer p, int luck, Random r) {
+    private static void punish(ServerLevel level, BlockPos pos, ServerPlayer p, int luck, RandomSource r) {
         List<Runnable> pool = new ArrayList<>(List.of(
                 () -> waterCage(level, pos),                 // 水牢
                 () -> lavaCage(level, pos),                  // 岩浆牢
@@ -202,9 +202,23 @@ public final class LootRegistry {
             Creeper c = EntityType.CREEPER.create(level);
             if (c != null) {
                 c.moveTo(pos.getX() + 0.5, pos.getY() + 1, pos.getZ() + 0.5, 0, 0);
-                if (luck <= -50) c.setPowered(true); // 闪电苦力怕
+                if (luck <= -50) makePowered(c); // 闪电苦力怕
                 level.addFreshEntity(c);
             }
+        }
+    }
+
+    /** 用反射拿 Creeper 私有的 DATA_IS_POWERED，避免版本字段名差异导致编译失败 */
+    private static void makePowered(Creeper c) {
+        try {
+            java.lang.reflect.Field f = Creeper.class.getDeclaredField("DATA_IS_POWERED");
+            f.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            net.minecraft.network.syncher.EntityDataAccessor<Boolean> acc =
+                    (net.minecraft.network.syncher.EntityDataAccessor<Boolean>) f.get(null);
+            c.getEntityData().set(acc, true);
+        } catch (Throwable ignored) {
+            // 拿不到就当普通苦力怕，不影响其他功能
         }
     }
 

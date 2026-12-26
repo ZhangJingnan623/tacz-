@@ -1,6 +1,7 @@
 package com.lbt.luckyblocktacz.util;
 
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.util.RandomSource;
 import net.minecraft.world.item.ItemStack;
 
 import java.lang.reflect.Method;
@@ -57,8 +58,7 @@ public final class TaczBridge {
         if (resolved) return;
         resolved = true;
         try {
-            Class<?> itemCls = Class.forName("net.minecraft.world.item.Item");
-            // Forge 注册表里按 id 取共享物品（不能用 ForgeRegistries 硬引用类名以外的东西）
+            // Forge 注册表里按 id 取共享物品
             Object reg = Class.forName("net.minecraftforge.registries.ForgeRegistries")
                     .getField("ITEMS").get(null);
             Method getValue = reg.getClass().getMethod("getValue",
@@ -96,7 +96,6 @@ public final class TaczBridge {
                     for (Object a : (Collection<?>) ammoIds) ammos.add(String.valueOf(a));
                 }
                 if (ammos.isEmpty()) {
-                    // 尝试取单个口径字段
                     Object one = call(g, "getAmmoId");
                     if (one != null) ammos.add(String.valueOf(one));
                 }
@@ -130,7 +129,7 @@ public final class TaczBridge {
     }
 
     /** 随机一把枪 + 它对应的一堆子弹（子弹组数由调用方决定） */
-    public static List<ItemStack> randomGunWithAmmo(Random random, int ammoStacks) {
+    public static List<ItemStack> randomGunWithAmmo(RandomSource random, int ammoStacks) {
         List<ItemStack> out = new ArrayList<>();
         if (!available()) return out;
         String gunId = ALL_GUNS.get(random.nextInt(ALL_GUNS.size()));
@@ -144,7 +143,7 @@ public final class TaczBridge {
     }
 
     /** 随机一件配件（同样走 tacz:attachment + NBT） */
-    public static ItemStack randomAttachment(Random random) { return ItemStack.EMPTY; }
+    public static ItemStack randomAttachment(RandomSource random) { return ItemStack.EMPTY; }
 
     public static ItemStack makeGun(String gunId) {
         if (gunItem == null) return ItemStack.EMPTY;
@@ -158,7 +157,7 @@ public final class TaczBridge {
 
     public static ItemStack makeAmmo(String ammoId) {
         if (ammoItem == null) return ItemStack.EMPTY;
-        ItemStack s = new ItemStack(ammoItem, ammoItem.getDefaultMaxStackSize());
+        ItemStack s = new ItemStack(ammoItem);
         CompoundTag tag = s.getOrCreateTag();
         tag.putString("AmmoId", ammoId);
         return s;
