@@ -18,14 +18,15 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Generate Gradle 8.1.1 wrapper (bypass build.gradle)
+      - name: Install Gradle 8.1.1
         run: |
-          echo "" > dummy.gradle
-          gradle -b dummy.gradle wrapper --gradle-version 8.1.1 --no-daemon
-          rm dummy.gradle
+          curl -sL https://services.gradle.org/distributions/gradle-8.1.1-bin.zip -o gradle-bin.zip
+          unzip -q gradle-bin.zip
+          echo "$PWD/gradle-8.1.1/bin" >> $GITHUB_PATH
+          gradle-8.1.1/bin/gradle --version
 
-      - name: Build with Gradle wrapper
-        run: ./gradlew build --no-daemon --stacktrace
+      - name: Build
+        run: gradle build --no-daemon --stacktrace
 
       - name: Upload jar artifact
         uses: actions/upload-artifact@v4
