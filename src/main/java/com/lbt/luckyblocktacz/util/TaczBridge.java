@@ -1,167 +1,320 @@
 package com.lbt.luckyblocktacz.util;
 
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.*;
 
 /**
- * 与 TaCZ 的全部交互都走反射：
- * - 编译期不需要 TaCZ 的 jar，没装 TaCZ 时不会崩溃（只会提示无法生成枪械）
- * - 运行时从 TimelessAPI 读取枪械/弹药索引，额外装的枪包也会自动进池
+ * 与 TaCZ 的全部交互走反射，编译期不需要 TaCZ 的 jar。
  *
- * TaCZ 的物品是"共享物品 + NBT"模型：
- *   枪   物品 id = tacz:modern_kinetic_gun ，NBT GunId = 枪的注册名
- *   子弹 物品 id = tacz:ammo               ，NBT AmmoId = 子弹的注册名
+ * 已按 tacz-forge-1.20.1-1.2.0-hotfix2 的真实类结构核对：
+ *   TimelessAPI.getAllCommonGunIndex()       -> Set<Map.Entry<ResourceLocation, CommonGunIndex>>
+ *   TimelessAPI.getAllCommonAmmoIndex()      -> Set<Map.Entry<ResourceLocation, CommonAmmoIndex>>
+ *   TimelessAPI.getAllCommonAttachmentIndex()-> Set<Map.Entry<ResourceLocation, CommonAttachmentIndex>>
+ *   CommonGunIndex.getGunData()              -> GunData
+ *   GunData.getAmmoId() / getAmmoAmount()
+ *   CommonAmmoIndex.getStackSize()
+ *   GunItemBuilder.create().setId().setAmmoCount().setAmmoInBarrel().build()
+ *
+ * TaCZ 是"共享物品 + NBT"模型：
+ *   tacz:modern_kinetic_gun (GunId) / tacz:ammo (AmmoId)
+ *   tacz:attachment (AttachmentId) / tacz:ammo_box (AmmoId, AmmoCount)
  */
 public final class TaczBridge {
 
     private static boolean resolved = false;
-    private static Object api;                       // TimelessAPI 实例
-    private static Method getAllGunIndex;            // -> Collection<CommonGunIndex>
-    private static Method getAllAmmoIndex;           // -> Collection<CommonAmmoIndex>
-    private static net.minecraft.world.item.Item gunItem;
-    private static net.minecraft.world.item.Item ammoItem;
+    private static Item gunItem, ammoItem, attachmentItem, ammoBoxItem;
+    private static Method apiAllGuns, apiAllAmmos, apiAllAttachments;
 
-    // 枪 -> 可用弹药列表（注册名）
-    private static final Map<String, List<String>> GUN_AMMO = new LinkedHashMap<>();
-    private static final List<String> ALL_GUNS = new ArrayList<>();
-    private static final List<String> ALL_AMMO = new ArrayList<>();
-
-    // 枪族关键词 -> 默认口径（枪包没声明时的兜底配对）
-    private static final Map<String, String> FALLBACK = new LinkedHashMap<>();
-    static {
-        FALLBACK.put("pistol",  "tacz:9mm");
-        FALLBACK.put("smg",     "tacz:9mm");
-        FALLBACK.put("rifle",   "tacz:556x45");
-        FALLBACK.put("carbine", "tacz:556x45");
-        FALLBACK.put("lmg",     "tacz:556x45");
-        FALLBACK.put("sniper",  "tacz:308");
-        FALLBACK.put("sr",      "tacz:308");
-        FALLBACK.put("shotgun", "tacz:12g");
-        FALLBACK.put("mg",      "tacz:308");
-    }
+    private static final List<String> GUNS = new ArrayList<>();
+    private static final List<String> AMMOS = new ArrayList<>();
+    private static final List<String> ATTACHMENTS = new ArrayList<>();
+    /** 枪 ID -> 口径 ID */
+    private static final Map<String, String> GUN_AMMO = new HashMap<>();
+    /** 枪 ID -> 弹匣容量 */
+    private static final Map<String, Integer> GUN_MAG = new HashMap<>();
+    /** 口径 ID -> 每组堆叠数 */
+    private static final Map<String, Integer> AMMO_STACK = new HashMap<>();
 
     private TaczBridge() {}
 
+    private static void log(String s) { System.out.println("[幸运方块] " + s); }
+
     public static boolean available() {
         resolve();
-        return gunItem != null && ammoItem != null && !ALL_GUNS.isEmpty();
+        return gunItem != null && !GUNS.isEmpty();
     }
 
-    public static int gunCount() { return ALL_GUNS.size(); }
-    public static int ammoCount() { return ALL_AMMO.size(); }
+    public static int gunCount() { resolve(); return GUNS.size(); }
+    public static int ammoCount() { resolve(); return AMMOS.size(); }
+    public static int attachmentCount() { resolve(); return ATTACHMENTS.size(); }
+
+    /* ========================= 初始化 ========================= */
 
     private static synchronized void resolve() {
         if (resolved) return;
         resolved = true;
+
+        gunItem = item("modern_kinetic_gun");
+        ammoItem = item("ammo");
+        attachmentItem = item("attachment");
+        ammoBoxItem = item("ammo_box");
+
         try {
-            // Forge 注册表里按 id 取共享物品
-            Object reg = Class.forName("net.minecraftforge.registries.ForgeRegistries")
-                    .getField("ITEMS").get(null);
-            Method getValue = reg.getClass().getMethod("getValue",
-                    net.minecraft.resources.ResourceLocation.class);
-            gunItem = (net.minecraft.world.item.Item) getValue.invoke(reg,
-                    new net.minecraft.resources.ResourceLocation("tacz", "modern_kinetic_gun"));
-            ammoItem = (net.minecraft.world.item.Item) getValue.invoke(reg,
-                    new net.minecraft.resources.ResourceLocation("tacz", "ammo"));
+            Class<?> api = Class.forName("com.tacz.guns.api.TimelessAPI");
+            apiAllGuns = api.getMethod("getAllCommonGunIndex");
+            apiAllAmmos = api.getMethod("getAllCommonAmmoIndex");
+            try { apiAllAttachments = api.getMethod("getAllCommonAttachmentIndex"); }
+            catch (Throwable ignored) { apiAllAttachments = null; }
+            scanAmmos();
+            scanAttachments();
+            scanGuns();
         } catch (Throwable t) {
-            gunItem = null; ammoItem = null;
+            log("TaCZ API 不可用: " + t);
         }
-        try {
-            Class<?> apiCls = Class.forName("com.tacz.guns.api.TimelessAPI");
-            Method get = apiCls.getMethod("get");
-            api = get.invoke(null);
-            getAllGunIndex = apiCls.getMethod("getAllCommonGunIndex");
-            getAllAmmoIndex = apiCls.getMethod("getAllCommonAmmoIndex");
-            scan();
-        } catch (Throwable t) {
-            api = null; // TaCZ 没装或版本不匹配
-        }
+        log("扫描完成 -> 枪=" + GUNS.size() + " 弹药=" + AMMOS.size()
+                + " 配件=" + ATTACHMENTS.size()
+                + " 物品=" + (gunItem != null) + "/" + (ammoItem != null)
+                + "/" + (attachmentItem != null) + "/" + (ammoBoxItem != null));
     }
 
-    @SuppressWarnings("unchecked")
-    private static void scan() {
+    private static Item item(String path) {
+        ResourceLocation rl = new ResourceLocation("tacz", path);
+        // 路径 1：原版注册表（Forge 模组的物品同样注册在这里）
         try {
-            Collection<?> guns = (Collection<?>) getAllGunIndex.invoke(api);
-            for (Object g : guns) {
-                String id = String.valueOf(call(g, "getId"));
-                if (id == null || id.equals("null")) continue;
-                ALL_GUNS.add(id);
-                List<String> ammos = new ArrayList<>();
-                Object ammoIds = call(g, "getAmmoIdList");
-                if (ammoIds instanceof Collection) {
-                    for (Object a : (Collection<?>) ammoIds) ammos.add(String.valueOf(a));
-                }
-                if (ammos.isEmpty()) {
-                    Object one = call(g, "getAmmoId");
-                    if (one != null) ammos.add(String.valueOf(one));
-                }
-                if (ammos.isEmpty()) {
-                    String f = fallbackFor(id);
-                    if (f != null) ammos.add(f);
-                }
-                GUN_AMMO.put(id, ammos);
+            Object reg = Class.forName("net.minecraft.core.BuiltInRegistries").getField("ITEM").get(null);
+            Method m = net.minecraft.core.Registry.class.getMethod("getOptional", ResourceLocation.class);
+            m.setAccessible(true);
+            Object opt = m.invoke(reg, rl);
+            if (opt instanceof Optional<?> o && o.isPresent()) return (Item) o.get();
+        } catch (Throwable ignored) { }
+        // 路径 2：Registry.get(ResourceLocation)
+        try {
+            Object reg = Class.forName("net.minecraft.core.BuiltInRegistries").getField("ITEM").get(null);
+            Method m = net.minecraft.core.Registry.class.getMethod("get", ResourceLocation.class);
+            m.setAccessible(true);
+            Object v = m.invoke(reg, rl);
+            if (v instanceof Item i && v != net.minecraft.world.item.Items.AIR) return i;
+        } catch (Throwable ignored) { }
+        // 路径 3：ForgeRegistries.ITEMS.getValue
+        try {
+            Object reg = Class.forName("net.minecraftforge.registries.ForgeRegistries").getField("ITEMS").get(null);
+            Method m = find(reg, "getValue", 1);
+            if (m != null) {
+                Object v = m.invoke(reg, rl);
+                if (v instanceof Item i) return i;
             }
-            Collection<?> ammos = (Collection<?>) getAllAmmoIndex.invoke(api);
-            for (Object a : ammos) {
-                String id = String.valueOf(call(a, "getId"));
-                if (id != null && !id.equals("null")) ALL_AMMO.add(id);
-            }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) { }
+        log("取物品 " + path + " 失败（三条路径都没拿到）");
+        return null;
     }
 
-    private static String fallbackFor(String gunId) {
-        String low = gunId.toLowerCase(Locale.ROOT);
-        for (Map.Entry<String, String> e : FALLBACK.entrySet()) {
-            if (low.contains(e.getKey())) return e.getValue();
-        }
-        return ALL_AMMO.isEmpty() ? "tacz:9mm" : ALL_AMMO.get(0);
-    }
-
-    private static Object call(Object target, String method) {
+    private static void scanAmmos() {
         try {
-            Method m = target.getClass().getMethod(method);
+            for (Object e : entries(apiAllAmmos.invoke(null))) {
+                String id = key(e);
+                if (!valid(id)) continue;
+                AMMOS.add(id);
+                Integer size = intCall(value(e), "getStackSize");
+                AMMO_STACK.put(id, size == null ? 60 : Math.max(1, size));
+            }
+        } catch (Throwable t) { log("扫描弹药索引失败: " + t); }
+    }
+
+    private static void scanAttachments() {
+        if (apiAllAttachments == null) return;
+        try {
+            for (Object e : entries(apiAllAttachments.invoke(null))) {
+                String id = key(e);
+                if (valid(id)) ATTACHMENTS.add(id);
+            }
+        } catch (Throwable t) { log("扫描配件索引失败: " + t); }
+    }
+
+    private static void scanGuns() {
+        try {
+            for (Object e : entries(apiAllGuns.invoke(null))) {
+                String id = key(e);
+                Object index = value(e);
+                if (!valid(id)) continue;
+                GUNS.add(id);
+
+                Object data = call(index, "getGunData");
+                Object ammo = (data != null) ? call(data, "getAmmoId") : null;
+                String ammoId = ammo == null ? null : String.valueOf(ammo);
+                if (!valid(ammoId)) ammoId = fallbackAmmo(id);
+                GUN_AMMO.put(id, ammoId);
+
+                Integer mag = (data != null) ? intCall(data, "getAmmoAmount") : null;
+                GUN_MAG.put(id, mag == null ? 30 : Math.max(1, mag));
+            }
+        } catch (Throwable t) { log("扫描枪械索引失败: " + t); }
+    }
+
+    private static List<Object> entries(Object raw) {
+        List<Object> out = new ArrayList<>();
+        if (raw instanceof Map<?, ?> m) { out.addAll(m.entrySet()); return out; }
+        if (raw instanceof Iterable<?> it) { for (Object o : it) out.add(o); return out; }
+        if (raw instanceof Object[] arr) out.addAll(Arrays.asList(arr));
+        return out;
+    }
+
+    private static String key(Object e) {
+        return (e instanceof Map.Entry<?, ?> me) ? String.valueOf(me.getKey()) : null;
+    }
+
+    private static Object value(Object e) {
+        return (e instanceof Map.Entry<?, ?> me) ? me.getValue() : e;
+    }
+
+    private static boolean valid(String s) {
+        return s != null && !s.isEmpty() && !s.equals("null");
+    }
+
+    private static String fallbackAmmo(String gunId) {
+        if (!AMMOS.isEmpty()) return AMMOS.get(0);
+        return "tacz:9mm";
+    }
+
+    private static Object call(Object target, String name) {
+        if (target == null) return null;
+        try {
+            Method m = target.getClass().getMethod(name);
+            m.setAccessible(true);
             return m.invoke(target);
         } catch (Throwable t) { return null; }
     }
 
-    /** 随机一把枪 + 它对应的一堆子弹（子弹组数由调用方决定） */
-    public static List<ItemStack> randomGunWithAmmo(RandomSource random, int ammoStacks) {
+    private static Integer intCall(Object target, String name) {
+        Object o = call(target, name);
+        return (o instanceof Number n) ? n.intValue() : null;
+    }
+
+    private static Method find(Object target, String name, int argc) {
+        for (Method m : target.getClass().getMethods()) {
+            if (m.getName().equals(name) && m.getParameterCount() == argc) {
+                m.setAccessible(true);
+                return m;
+            }
+        }
+        return null;
+    }
+
+    /* ========================= 构造器 ========================= */
+
+    /** 用 TaCZ 官方 GunItemBuilder 造一把满弹匣、已上膛的枪；失败回退手写 NBT */
+    public static ItemStack makeGun(String gunId) {
+        if (gunItem == null || !valid(gunId)) return ItemStack.EMPTY;
+        try {
+            Class<?> cb = Class.forName("com.tacz.guns.api.item.builder.GunItemBuilder");
+            Object b = cb.getMethod("create").invoke(null);
+            Method setId = find(b, "setId", 1);
+            Method setAmmo = find(b, "setAmmoCount", 1);
+            Method setBarrel = find(b, "setAmmoInBarrel", 1);
+            Method setCount = find(b, "setCount", 1);
+            Method build = find(b, "build", 0);
+            if (setId != null && build != null) {
+                setId.invoke(b, ResourceLocation.tryParse(gunId));
+                if (setAmmo != null) setAmmo.invoke(b, GUN_MAG.getOrDefault(gunId, 30));
+                if (setBarrel != null) setBarrel.invoke(b, true);
+                if (setCount != null) setCount.invoke(b, 1);
+                Object stack = build.invoke(b);
+                if (stack instanceof ItemStack s && !s.isEmpty()) return s;
+            }
+        } catch (Throwable ignored) { }
+
+        ItemStack s = new ItemStack(gunItem);
+        CompoundTag t = s.getOrCreateTag();
+        t.putString("GunId", gunId);
+        t.putInt("GunCurrentAmmoCount", GUN_MAG.getOrDefault(gunId, 30));
+        t.putBoolean("HasBulletInBarrel", true);
+        return s;
+    }
+
+    public static ItemStack makeAmmo(String ammoId, int count) {
+        if (ammoItem == null || !valid(ammoId)) return ItemStack.EMPTY;
+        ItemStack s = new ItemStack(ammoItem);
+        s.getOrCreateTag().putString("AmmoId", ammoId);
+        s.setCount(Math.max(1, count));
+        return s;
+    }
+
+    public static ItemStack makeAmmoBox(String ammoId, int count) {
+        if (ammoBoxItem == null || !valid(ammoId)) return ItemStack.EMPTY;
+        ItemStack s = new ItemStack(ammoBoxItem);
+        CompoundTag t = s.getOrCreateTag();
+        t.putString("AmmoId", ammoId);
+        t.putInt("AmmoCount", Math.max(1, count));
+        t.putInt("Level", 1);
+        return s;
+    }
+
+    public static ItemStack makeAttachment(String id) {
+        if (attachmentItem == null || !valid(id)) return ItemStack.EMPTY;
+        ItemStack s = new ItemStack(attachmentItem);
+        s.getOrCreateTag().putString("AttachmentId", id);
+        return s;
+    }
+
+    /* ========================= 掉落组合 ========================= */
+
+    public static String ammoOf(String gunId) {
+        String a = GUN_AMMO.get(gunId);
+        return valid(a) ? a : fallbackAmmo(gunId);
+    }
+
+    public static int stackOf(String ammoId) {
+        return AMMO_STACK.getOrDefault(ammoId, 60);
+    }
+
+    public static String randomGun(RandomSource r) {
+        return GUNS.isEmpty() ? null : GUNS.get(r.nextInt(GUNS.size()));
+    }
+
+    public static String randomAttachment(RandomSource r) {
+        return ATTACHMENTS.isEmpty() ? null : ATTACHMENTS.get(r.nextInt(ATTACHMENTS.size()));
+    }
+
+    /** 一整套军火：若干把枪 + 每把枪对应口径的子弹/弹药盒 + 随机配件 */
+    public static List<ItemStack> randomLoadout(RandomSource r, int gunCount, int ammoStacks, int attachmentCount) {
         List<ItemStack> out = new ArrayList<>();
         if (!available()) return out;
-        String gunId = ALL_GUNS.get(random.nextInt(ALL_GUNS.size()));
-        out.add(makeGun(gunId));
-        List<String> ammos = GUN_AMMO.getOrDefault(gunId, Collections.emptyList());
-        if (ammos.isEmpty()) return out;
-        String ammoId = ammos.get(random.nextInt(ammos.size()));
-        int stacks = Math.max(1, ammoStacks);
-        for (int i = 0; i < stacks; i++) out.add(makeAmmo(ammoId));
+        Set<String> used = new HashSet<>();
+        int n = Math.min(Math.max(1, gunCount), GUNS.size());
+        for (int i = 0; i < n; i++) {
+            String gun = randomGun(r);
+            for (int retry = 0; retry < 4 && used.contains(gun); retry++) gun = randomGun(r);
+            if (gun == null) break;
+            used.add(gun);
+
+            out.add(makeGun(gun));
+            String ammo = ammoOf(gun);
+            int stack = stackOf(ammo);
+            for (int k = 0; k < Math.max(1, ammoStacks); k++) out.add(makeAmmo(ammo, stack));
+            out.add(makeAmmoBox(ammo, stack * 6));
+            for (int k = 0; k < attachmentCount; k++) {
+                String att = randomAttachment(r);
+                if (att != null) out.add(makeAttachment(att));
+            }
+        }
         return out;
     }
 
-    /** 随机一件配件（同样走 tacz:attachment + NBT） */
-    public static ItemStack randomAttachment(RandomSource random) { return ItemStack.EMPTY; }
-
-    public static ItemStack makeGun(String gunId) {
-        if (gunItem == null) return ItemStack.EMPTY;
-        ItemStack s = new ItemStack(gunItem);
-        CompoundTag tag = s.getOrCreateTag();
-        tag.putString("GunId", gunId);
-        tag.putInt("GunCurrentAmmoCount", 0);
-        tag.putBoolean("HasBulletInBarrel", false);
-        return s;
+    /** 兼容旧调用 */
+    public static List<ItemStack> randomGunWithAmmo(RandomSource r, int ammoStacks) {
+        return randomLoadout(r, 1, ammoStacks, 0);
     }
 
-    public static ItemStack makeAmmo(String ammoId) {
-        if (ammoItem == null) return ItemStack.EMPTY;
-        ItemStack s = new ItemStack(ammoItem);
-        CompoundTag tag = s.getOrCreateTag();
-        tag.putString("AmmoId", ammoId);
-        return s;
+    public static void reload() {
+        resolved = false;
+        GUNS.clear(); AMMOS.clear(); ATTACHMENTS.clear();
+        GUN_AMMO.clear(); GUN_MAG.clear(); AMMO_STACK.clear();
+        resolve();
     }
-
-    public static void reload() { resolved = false; GUN_AMMO.clear(); ALL_GUNS.clear(); ALL_AMMO.clear(); resolve(); }
 }
