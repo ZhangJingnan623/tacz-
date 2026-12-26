@@ -18,8 +18,11 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Generate Gradle 8.1.1 wrapper
-        run: gradle wrapper --gradle-version 8.1.1 --no-daemon
+      - name: Generate Gradle 8.1.1 wrapper (bypass build.gradle)
+        run: |
+          echo "" > dummy.gradle
+          gradle -b dummy.gradle wrapper --gradle-version 8.1.1 --no-daemon
+          rm dummy.gradle
 
       - name: Build with Gradle wrapper
         run: ./gradlew build --no-daemon --stacktrace
