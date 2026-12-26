@@ -18,11 +18,11 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
+      - name: Generate Gradle 8.1.1 wrapper
+        run: gradle wrapper --gradle-version 8.1.1 --no-daemon
 
-      - name: Build with Gradle
-        run: gradle build --no-daemon --stacktrace
+      - name: Build with Gradle wrapper
+        run: ./gradlew build --no-daemon --stacktrace
 
       - name: Upload jar artifact
         uses: actions/upload-artifact@v4
