@@ -1,0 +1,32 @@
+modLoader = "javafml"
+loaderVersion = "[47,)"
+license = "MIT"
+
+[[mods]]
+modId = "luckyblocktacz"
+version = "1.0.0"
+displayName = "Lucky Block TaCZ"
+description = '''四档运气枪械幸运方块（TaCZ 附属，1.20.1 Forge）'''
+authors = "Yuanbao"
+
+[[dependencies.luckyblocktacz]]
+modId = "forge"
+mandatory = true
+versionRange = "[47,)"
+ordering = "NONE"
+side = "BOTH"
+
+[[dependencies.luckyblocktacz]]
+modId = "minecraft"
+mandatory = true
+versionRange = "[1.20.1]"
+ordering = "NONE"
+side = "BOTH"
+
+# 软依赖：没装 TaCZ 也能进游戏，只是不出枪
+[[dependencies.luckyblocktacz]]
+modId = "tacz"
+mandatory = false
+versionRange = "[1.1.4,)"
+ordering = "AFTER"
+side = "BOTH"
